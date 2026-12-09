@@ -1,0 +1,22 @@
+# Maintainer: Andrew Hexen <SyberHexen at users dot noreply dot github dot com>
+pkgname=modprobed-missing
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Record drivers a localmodconfig kernel lacks for present devices into modprobed-db'
+arch=('any')
+url='https://github.com/Syb3rEX/modprobed-missing'
+license=('MIT')
+depends=('bash' 'kmod' 'modprobed-db')
+optdepends=('libnotify: desktop notification when a driver is recorded')
+source=("git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+check() {
+  cd "$pkgname"
+  make check
+}
+
+package() {
+  cd "$pkgname"
+  make DESTDIR="$pkgdir" install
+}

@@ -1,0 +1,7 @@
+[Unit]
+Description=Record drivers the running kernel lacks for present devices
+Documentation=https://github.com/Syb3rEX/modprobed-missing
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/modprobed-missing

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for devices whose driver the running kernel lacks
+Documentation=https://github.com/Syb3rEX/modprobed-missing
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

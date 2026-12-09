@@ -1,0 +1,179 @@
+#!/bin/bash
+# modprobed-missing: record drivers the running kernel lacks for devices that are present.
+#
+# A kernel built with `make localmodconfig` from modprobed-db's list has no trace of the
+# drivers it left out, so a new device simply stays without a driver, and modprobed-db,
+# which only records modules that were loaded, never learns about it. modprobed-missing
+# looks up every device that has no driver in the module catalogue of a full kernel
+# installed alongside (e.g. the distribution's stock kernel), and adds the module names the
+# running kernel lacks to modprobed-db's list, so the next kernel build includes them.
+#
+# Usage: modprobed-missing [-n] [-v] [-k VERSION] | -s [-k VERSION]
+#   -n          dry run: show what would be recorded (ends with a summary line), change nothing
+#   -v          verbose: list every device without a driver and why it was skipped
+#   -s          status: modules on the list that the running kernel doesn't have yet
+#   -k VERSION  full kernel to resolve against (a directory in /lib/modules)
+#   -h          this help      -V  version
+# Without -n/-s it records what it finds, prints it and sends a desktop notification;
+# the systemd user timer runs it that way, quiet when there is nothing new.
+#
+# Environment: MODPROBED_MISSING_KERNEL (same as -k), MODPROBED_MISSING_DB (list path).
+# Ignore file: ${XDG_CONFIG_HOME:-~/.config}/modprobed-missing.ignore, one module per line.
+#
+# SPDX-License-Identifier: MIT
+
+set -u
+VERSION=0.1.0
+RUNNING="$(uname -r)"
+DRY=0
+VERBOSE=0
+STATUS=0
+FULL="${MODPROBED_MISSING_KERNEL:-}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n) DRY=1 ;;
+        -v) VERBOSE=1 ;;
+        -nv|-vn) DRY=1; VERBOSE=1 ;;
+        -s) STATUS=1 ;;
+        -k) shift; FULL="${1:-}" ;;
+        -h|--help) sed -n '2,22s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        -V|--version) echo "modprobed-missing $VERSION"; exit 0 ;;
+        *) echo "modprobed-missing: unknown option $1 (try -h)" >&2; exit 2 ;;
+    esac
+    shift
+done
+vlog() { [ $VERBOSE -eq 1 ] && echo "  $*"; return 0; }
+die() { echo "modprobed-missing: $*" >&2; exit 1; }
+
+# modprobed-db's list: its DBPATH setting, else its current and its old default location.
+find_db() {
+    local conf dbpath=""
+    [ -n "${MODPROBED_MISSING_DB:-}" ] && { echo "$MODPROBED_MISSING_DB"; return; }
+    for conf in "${XDG_CONFIG_HOME:-$HOME/.config}/modprobed-db/modprobed-db.conf" \
+                "${XDG_CONFIG_HOME:-$HOME/.config}/modprobed-db.conf"; do
+        if [ -f "$conf" ]; then
+            dbpath="$(sed -n 's/^[[:space:]]*DBPATH=["'\'']\{0,1\}\([^"'\'']*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$conf" | tail -1)"
+            [ -n "$dbpath" ] && break
+        fi
+    done
+    dbpath="${dbpath/#\~/$HOME}"
+    if [ -n "$dbpath" ] && [ -f "$dbpath/modprobed.db" ]; then echo "$dbpath/modprobed.db"; return; fi
+    for f in "${XDG_DATA_HOME:-$HOME/.local/share}/modprobed-db/modprobed.db" \
+             "${XDG_CONFIG_HOME:-$HOME/.config}/modprobed.db"; do
+        [ -f "$f" ] && { echo "$f"; return; }
+    done
+}
+DB="$(find_db)"
+[ -n "$DB" ] || die "modprobed-db's list not found (run 'modprobed-db store' first, or set MODPROBED_MISSING_DB)"
+
+# Reference kernel: the installed kernel with the most modules, if it has clearly more than
+# the running one (a distribution kernel next to a localmodconfig build).
+count_mods() { grep -c '\.ko' "/lib/modules/$1/modules.dep" 2>/dev/null || echo 0; }
+if [ -z "$FULL" ]; then
+    best=0
+    for dir in /lib/modules/*/; do
+        v="$(basename "$dir")"
+        [ "$v" = "$RUNNING" ] && continue
+        n="$(count_mods "$v")"
+        [ "$n" -gt "$best" ] && { best=$n; FULL=$v; }
+    done
+    run_n="$(count_mods "$RUNNING")"
+    if [ -z "$FULL" ] || [ "$best" -le $((run_n * 2)) ]; then
+        die "no full kernel to resolve against (install your distribution's stock kernel, or use -k)"
+    fi
+fi
+[ -f "/lib/modules/$FULL/modules.dep" ] || die "/lib/modules/$FULL has no modules.dep"
+
+# Matches that are not real gaps. Add your own to the ignore file.
+#  fjes:         Fujitsu Extended Socket NIC; claims the generic PNP0C02 (motherboard
+#                resources) id every PC has, and gives up without the hardware
+#  acpi_cpufreq: fallback cpufreq device, unbound on purpose when amd_pstate drives the CPU
+IGNORE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/modprobed-missing.ignore"
+declare -A ignore=([fjes]=1 [acpi_cpufreq]=1)
+if [ -f "$IGNORE_FILE" ]; then
+    while read -r m _; do
+        [[ -z "$m" || "$m" == \#* ]] || ignore[${m//-/_}]=1
+    done < "$IGNORE_FILE"
+fi
+
+# Is module $1 available in kernel $2 (as a module or built in, bool options included)?
+in_kernel() { modinfo -k "$2" -F name "$1" >/dev/null 2>&1; }
+in_running() { in_kernel "$1" "$RUNNING"; }
+
+if [ $STATUS -eq 1 ]; then
+    pending=()
+    while read -r mod; do
+        [ -n "$mod" ] || continue
+        in_running "$mod" && continue
+        # only modules the full kernel knows (skips out-of-tree names such as nvidia)
+        in_kernel "$mod" "$FULL" || continue
+        pending+=("$mod")
+    done < "$DB"
+    if [ ${#pending[@]} -eq 0 ]; then
+        echo "$RUNNING has every listed module."
+    else
+        echo "On the list but not in $RUNNING (rebuild your kernel to get them):"
+        printf '  %s\n' "${pending[@]}"
+    fi
+    exit 0
+fi
+
+declare -A found=()
+checked=0
+unbound=0
+[ $VERBOSE -eq 1 ] && echo "Devices without a driver (checked against $RUNNING, resolved with $FULL):"
+# ACPI nodes are firmware descriptions: their platform/pnp twin is what a driver binds to.
+for dev in /sys/bus/*/devices/*; do
+    case "$dev" in /sys/bus/acpi/*) continue ;; esac
+    [ -r "$dev/modalias" ] || continue
+    checked=$((checked + 1))
+    [ -e "$dev/driver" ] && continue            # already has a driver
+    alias="$(cat "$dev/modalias" 2>/dev/null)"
+    [ -n "$alias" ] || continue
+    unbound=$((unbound + 1))
+    name="${dev#/sys/bus/}"; name="${name%%/*}/$(basename "$dev")"
+    # the running kernel has some driver for it (module or built in): not a build gap
+    have="$(modprobe -R "$alias" 2>/dev/null | tr '\n' ' ')"
+    if [ -n "$have" ]; then
+        vlog "$name: running kernel has ${have% } (driver not attached, normal for helper/sub-devices)"
+        continue
+    fi
+    mods="$(modprobe -S "$FULL" -R "$alias" 2>/dev/null | tr '\n' ' ')"
+    if [ -z "$mods" ]; then
+        vlog "$name: no driver in either kernel (normal for many devices)"
+        continue
+    fi
+    for mod in $mods; do
+        mod="${mod//-/_}"
+        if [ -n "${ignore[$mod]:-}" ]; then vlog "$name: $mod ignored (known false match)"; continue; fi
+        if in_running "$mod"; then vlog "$name: $mod is in the running kernel"; continue; fi
+        if grep -qx "$mod" "$DB"; then vlog "$name: $mod already on the list (pending rebuild, see -s)"; continue; fi
+        vlog "$name: $mod MISSING"
+        found[$mod]="${found[$mod]:-}${found[$mod]:+, }$(basename "$dev")"
+    done
+done
+
+if [ ${#found[@]} -eq 0 ]; then
+    if [ $DRY -eq 1 ] || [ $VERBOSE -eq 1 ]; then
+        echo "No missing drivers: $checked devices checked, $unbound without a driver, none needing one $RUNNING lacks."
+    fi
+    exit 0
+fi
+
+for mod in "${!found[@]}"; do
+    echo "missing driver: $mod (for ${found[$mod]})"
+done
+
+[ $DRY -eq 1 ] && exit 0
+
+printf '%s\n' "${!found[@]}" >> "$DB"
+sort -u -o "$DB" "$DB"
+
+list="$(printf '%s ' "${!found[@]}")"
+if command -v notify-send >/dev/null; then
+    notify-send -a "modprobed-missing" -i drive-harddisk \
+        "Kernel driver recorded" \
+        "Not in ${RUNNING}: ${list% }. Added to modprobed-db's list; rebuild your kernel to get it." 2>/dev/null
+fi
+exit 0
